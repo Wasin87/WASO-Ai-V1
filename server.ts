@@ -2,8 +2,7 @@ import express from 'express';
 import path from 'path';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Modality, LiveServerMessage } from '@google/genai';
+import { GoogleGenAI, Modality, LiveServerMessage, ThinkingLevel } from '@google/genai';
 
 const app = express();
 const PORT = 3000;
@@ -141,10 +140,62 @@ Always structure your answers cleanly, systematically, and professionally using 
     const candidateModels = Array.from(new Set([
       model,
       'gemini-3.6-flash',
-      'gemini-2.5-flash',
-      'gemini-2.5-pro',
-      'gemini-2.0-flash',
+      'gemini-3.1-flash-lite',
     ].filter(Boolean)));
+
+    const streamRequested = req.body.stream === true;
+
+    if (streamRequested) {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no'); // Prevent proxy buffering for immediate stream delivery
+
+      let stream: any = null;
+      let usedModel = 'gemini-3.6-flash';
+      let lastErr: any = null;
+
+      for (const mName of candidateModels) {
+        try {
+          stream = await ai.models.generateContentStream({
+            model: mName,
+            contents: cleanedContents,
+            config: {
+              systemInstruction: SYSTEM_PERSONA_INSTRUCTION,
+              thinkingConfig: mName.startsWith('gemini-3') ? { thinkingLevel: ThinkingLevel.LOW } : undefined
+            },
+          });
+          usedModel = mName;
+          break;
+        } catch (e: any) {
+          lastErr = e;
+          console.warn(`Streaming attempt for model ${mName} failed:`, e?.message || e);
+        }
+      }
+
+      if (!stream) {
+        res.write(`data: ${JSON.stringify({ error: lastErr?.message || 'Failed to initialize AI stream' })}\n\n`);
+        res.end();
+        return;
+      }
+
+      try {
+        for await (const chunk of stream) {
+          const text = chunk.text;
+          if (text) {
+            res.write(`data: ${JSON.stringify({ text, modelUsed: usedModel })}\n\n`);
+          }
+        }
+        res.write('data: [DONE]\n\n');
+        res.end();
+      } catch (streamErr: any) {
+        console.error('Error during streaming chunks:', streamErr);
+        res.write(`data: ${JSON.stringify({ error: streamErr?.message || 'Stream interrupted' })}\n\n`);
+        res.end();
+      }
+      return;
+    }
+
     let response: any = null;
     let usedModel = 'gemini-3.6-flash';
     let lastErr: any = null;
@@ -158,6 +209,7 @@ Always structure your answers cleanly, systematically, and professionally using 
             contents: cleanedContents,
             config: {
               systemInstruction: SYSTEM_PERSONA_INSTRUCTION,
+              thinkingConfig: mName.startsWith('gemini-3') ? { thinkingLevel: ThinkingLevel.LOW } : undefined
             },
           });
           usedModel = mName;
@@ -329,82 +381,85 @@ app.post('/api/gemini/tts', async (req, res) => {
 
 // Create HTTP Server & WebSocket Server for WASO Live
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/api/live' });
 
-wss.on('connection', async (clientWs: WebSocket) => {
-  console.log('WASO Live WebSocket client connected');
-  let liveSession: any = null;
+if (!process.env.VERCEL) {
+  const wss = new WebSocketServer({ server, path: '/api/live' });
 
-  try {
-    const ai = getGenAI();
-    liveSession = await ai.live.connect({
-      model: 'gemini-3.1-flash-live-preview',
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: {
-          voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Charon' } },
+  wss.on('connection', async (clientWs: WebSocket) => {
+    console.log('WASO Live WebSocket client connected');
+    let liveSession: any = null;
+
+    try {
+      const ai = getGenAI();
+      liveSession = await ai.live.connect({
+        model: 'gemini-3.1-flash-live-preview',
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Charon' } },
+          },
+          systemInstruction: SYSTEM_PERSONA_INSTRUCTION,
         },
-        systemInstruction: SYSTEM_PERSONA_INSTRUCTION,
-      },
-      callbacks: {
-        onmessage: (message: LiveServerMessage) => {
-          const audio = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
-          if (audio) {
-            clientWs.send(JSON.stringify({ audio }));
-          }
-          if (message.serverContent?.interrupted) {
-            clientWs.send(JSON.stringify({ interrupted: true }));
-          }
+        callbacks: {
+          onmessage: (message: LiveServerMessage) => {
+            const audio = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
+            if (audio) {
+              clientWs.send(JSON.stringify({ audio }));
+            }
+            if (message.serverContent?.interrupted) {
+              clientWs.send(JSON.stringify({ interrupted: true }));
+            }
+          },
+          onclose: () => {
+            console.log('Gemini Live session closed');
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.send(JSON.stringify({ status: 'closed' }));
+            }
+          },
+          onerror: (err) => {
+            console.error('Gemini Live session error:', err);
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.send(JSON.stringify({ error: err.message }));
+            }
+          },
         },
-        onclose: () => {
-          console.log('Gemini Live session closed');
-          if (clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ status: 'closed' }));
-          }
-        },
-        onerror: (err) => {
-          console.error('Gemini Live session error:', err);
-          if (clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ error: err.message }));
-          }
-        },
-      },
-    });
+      });
 
-    clientWs.send(JSON.stringify({ status: 'ready', message: 'WASO Live Audio Stream Connected' }));
+      clientWs.send(JSON.stringify({ status: 'ready', message: 'WASO Live Audio Stream Connected' }));
 
-    clientWs.on('message', (data: any) => {
-      try {
-        const parsed = JSON.parse(data.toString());
-        if (parsed.audio && liveSession) {
-          liveSession.sendRealtimeInput({
-            audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
-          });
-        } else if (parsed.text && liveSession) {
-          liveSession.sendRealtimeInput({
-            text: parsed.text,
-          });
-        }
-      } catch (e) {
-        console.error('Failed to process client audio frame:', e);
-      }
-    });
-
-    clientWs.on('close', () => {
-      console.log('WASO Live client disconnected');
-      if (liveSession) {
+      clientWs.on('message', (data: any) => {
         try {
-          liveSession.close();
+          const parsed = JSON.parse(data.toString());
+          if (parsed.audio && liveSession) {
+            liveSession.sendRealtimeInput({
+              audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
+            });
+          } else if (parsed.text && liveSession) {
+            liveSession.sendRealtimeInput({
+              text: parsed.text,
+            });
+          }
         } catch (e) {
-          // ignore
+          console.error('Failed to process client audio frame:', e);
         }
-      }
-    });
-  } catch (err: any) {
-    console.error('WASO Live Session Setup Error:', err);
-    clientWs.send(JSON.stringify({ error: err.message || 'Failed to establish Live Duplex Session' }));
-  }
-});
+      });
+
+      clientWs.on('close', () => {
+        console.log('WASO Live client disconnected');
+        if (liveSession) {
+          try {
+            liveSession.close();
+          } catch (e) {
+            // ignore
+          }
+        }
+      });
+    } catch (err: any) {
+      console.error('WASO Live Session Setup Error:', err);
+      clientWs.send(JSON.stringify({ error: err.message || 'Failed to establish Live Duplex Session' }));
+    }
+  });
+}
 
 // Setup Vite Development Middleware or Production Static Serve
 async function start() {
@@ -414,6 +469,7 @@ async function start() {
   }
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

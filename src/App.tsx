@@ -191,7 +191,7 @@ export default function App() {
           })
         );
       } else {
-        // Text / Code / Multimodal Synthesis Mode with Selected Model & Fallback
+        // Text / Code / Multimodal Synthesis Mode with Selected Model & Streaming
         const res = await fetch('/api/gemini/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -199,6 +199,7 @@ export default function App() {
             messages: updatedMessages,
             attachments,
             model: selectedModel,
+            stream: true,
           }),
         });
 
@@ -207,17 +208,16 @@ export default function App() {
           throw new Error(errData.error || 'AI Synthesis endpoint error');
         }
 
-        const data = await res.json();
-
+        const assistantMsgId = generateId();
         const assistantMsg: ChatMessage = {
-          id: generateId(),
+          id: assistantMsgId,
           role: 'assistant',
-          content: data.text,
+          content: '',
           timestamp: Date.now(),
-          modelUsed: data.modelUsed || selectedModel,
-          thinkingTimeMs: data.thinkingTimeMs,
+          modelUsed: selectedModel,
         };
 
+        // Add the empty assistant message immediately so the user sees the stream starting
         setSessions((prev) =>
           prev.map((s) => {
             if (s.id === activeSession.id) {
@@ -231,15 +231,77 @@ export default function App() {
           })
         );
 
-        // Auto Generate PDF or PPTX when requested in prompt
+        const reader = res.body?.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let accumulatedText = '';
+        let usedModel = selectedModel;
+
+        if (reader) {
+          let buffer = '';
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || ''; // Hold partial line in buffer
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+
+              if (trimmed.startsWith('data: ')) {
+                const dataStr = trimmed.slice(6);
+                if (dataStr === '[DONE]') continue;
+                try {
+                  const parsed = JSON.parse(dataStr);
+                  if (parsed.error) {
+                    throw new Error(parsed.error);
+                  }
+                  if (parsed.text) {
+                    accumulatedText += parsed.text;
+                    if (parsed.modelUsed) {
+                      usedModel = parsed.modelUsed;
+                    }
+
+                    // Update the message in-place
+                    setSessions((prev) =>
+                      prev.map((s) => {
+                        if (s.id === activeSession.id) {
+                          return {
+                            ...s,
+                            messages: s.messages.map((m) =>
+                              m.id === assistantMsgId
+                                ? { ...m, content: accumulatedText, modelUsed: usedModel }
+                                : m
+                            ),
+                          };
+                        }
+                        return s;
+                      })
+                    );
+                  }
+                } catch (e: any) {
+                  if (e.message && e.message.includes('Error')) {
+                    throw e;
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          throw new Error('ReadableStream not supported or empty body');
+        }
+
+        // Auto Generate PDF or PPTX when requested in prompt after streaming completes
         const lowerText = text.toLowerCase();
         if (lowerText.includes('pdf') || lowerText.includes('report document') || lowerText.includes('pdf report')) {
           setTimeout(() => {
-            exportToPDF(text.slice(0, 35) || 'WASO PDF Report', data.text);
+            exportToPDF(text.slice(0, 35) || 'WASO PDF Report', accumulatedText);
           }, 800);
         } else if (lowerText.includes('pptx') || lowerText.includes('presentation deck') || lowerText.includes('slides')) {
           setTimeout(() => {
-            exportToPPTX(text.slice(0, 35) || 'WASO Presentation', data.text);
+            exportToPPTX(text.slice(0, 35) || 'WASO Presentation', accumulatedText);
           }, 800);
         }
       }
@@ -314,6 +376,7 @@ export default function App() {
         body: JSON.stringify({
           messages: truncatedMessages,
           model: 'gemini-3.6-flash',
+          stream: true,
         }),
       });
 
@@ -321,15 +384,13 @@ export default function App() {
         throw new Error('Failed to resynthesize message');
       }
 
-      const data = await res.json();
-
+      const newAssistantMsgId = generateId();
       const newAssistantMsg: ChatMessage = {
-        id: generateId(),
+        id: newAssistantMsgId,
         role: 'assistant',
-        content: data.text,
+        content: '',
         timestamp: Date.now(),
-        modelUsed: data.modelUsed || 'gemini-3.6-flash',
-        thinkingTimeMs: data.thinkingTimeMs,
+        modelUsed: 'gemini-3.6-flash',
       };
 
       setSessions((prev) =>
@@ -344,6 +405,58 @@ export default function App() {
           return s;
         })
       );
+
+      const reader = res.body?.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let accumulatedText = '';
+      let usedModel = 'gemini-3.6-flash';
+
+      if (reader) {
+        let buffer = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+
+            if (trimmed.startsWith('data: ')) {
+              const dataStr = trimmed.slice(6);
+              if (dataStr === '[DONE]') continue;
+              try {
+                const parsed = JSON.parse(dataStr);
+                if (parsed.text) {
+                  accumulatedText += parsed.text;
+                  if (parsed.modelUsed) {
+                    usedModel = parsed.modelUsed;
+                  }
+
+                  setSessions((prev) =>
+                    prev.map((s) => {
+                      if (s.id === activeSession.id) {
+                        return {
+                          ...s,
+                          messages: s.messages.map((m) =>
+                            m.id === newAssistantMsgId
+                              ? { ...m, content: accumulatedText, modelUsed: usedModel }
+                              : m
+                          ),
+                        };
+                      }
+                      return s;
+                    })
+                  );
+                }
+              } catch (e) {}
+            }
+          }
+        }
+      }
     } catch (err: any) {
       console.error('Error during resynthesis:', err);
     } finally {
